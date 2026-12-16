@@ -1,0 +1,24 @@
+# Entorno virtual y archivos generados de Python
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# Secretos y variables de entorno
+.env
+.env.*
+!.env.example
+
+# Estado local del portafolio (umbrales, precios de referencia, alertas disparadas)
+config/portfolio_state.json
+
+# Logs y archivos temporales del sistema / IDEs
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
