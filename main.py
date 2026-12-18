@@ -8,7 +8,7 @@ from src.alerts import (
     sync_positions_with_state,
 )
 from src.config import Settings
-from src.discord_notifier import send_discord_embed
+from src.dashboard_exporter import build_dashboard_payload, write_dashboard_json
 from src.iol_client import IOLReadOnlyClient
 from src.market_data import fetch_ohlcv_bars
 from src.turtle_risk import calculate_n_from_ohlcv, compute_stop_price
@@ -16,46 +16,7 @@ from src.turtle_risk import calculate_n_from_ohlcv, compute_stop_price
 STATE_FILE = Path("config/portfolio_state.json")
 
 
-def run_init_check(settings: Settings) -> None:
-    client = IOLReadOnlyClient(
-        username=settings.iol_username,
-        password=settings.iol_password,
-    )
-    portfolio = client.get_portfolio(country=settings.iol_country)
-    assets = portfolio.get("activos", [])
-
-    if not assets:
-        summary = "No se encontraron activos en el portafolio o la estructura de respuesta vino vacía."
-    else:
-        lines = []
-        for item in assets:
-            titulo = item.get("titulo", {})
-            simbolo = titulo.get("simbolo", "SIN_SIMBOLO")
-            cantidad = item.get("cantidad", 0)
-            ultimo_precio = item.get("ultimoPrecio", 0)
-            valorizado = item.get("valorizado", 0)
-            lines.append(
-                f"- **{simbolo}**: {cantidad} unidades | Último: ${ultimo_precio} | Total: ${valorizado}"
-            )
-        summary = "\n".join(lines)
-
-    print("=== POSICIONES DETECTADAS EN IOL ===")
-    print(summary)
-
-    if settings.webhook_logs:
-        send_discord_embed(
-            webhook_url=settings.webhook_logs,
-            title="Configuración Inicial - Cartera IOL",
-            description=summary,
-            color=0x95A5A6,
-            footer="Modo solo lectura | Sin ejecución de órdenes",
-        )
-        print("Resumen enviado a #config-y-logs.")
-    else:
-        print("DISCORD_WEBHOOK_LOGS vacío: se omitió el envío a Discord por ahora.")
-
-
-def run_alerts_check(settings: Settings) -> None:
+def run_sync_and_export(settings: Settings, evaluate_alerts: bool) -> None:
     client = IOLReadOnlyClient(
         username=settings.iol_username,
         password=settings.iol_password,
@@ -72,7 +33,9 @@ def run_alerts_check(settings: Settings) -> None:
     if sync_summary["updated_qty"]:
         print("Cantidades actualizadas:", ", ".join(sync_summary["updated_qty"]))
 
-    alerts_found = 0
+    n_by_symbol: dict[str, float | None] = {}
+    collected_alerts: list[dict] = []
+
     for item in positions:
         titulo = item.get("titulo", {})
         symbol = titulo.get("simbolo")
@@ -89,10 +52,9 @@ def run_alerts_check(settings: Settings) -> None:
 
         if len(bars) >= 21:
             n_val = calculate_n_from_ohlcv(bars, period=20)
+            n_by_symbol[symbol] = round(n_val, 4)
             cfg["n_value"] = round(n_val, 4)
 
-            # Si aún no hay stop_price configurado, calcula una referencia inicial de 2N
-            # sobre el último cierre OHLCV (útil para inspección; ajustalo si operás en ARS).
             if cfg.get("stop_price") is None:
                 direction = cfg.get("direction", "long")
                 ref_entry = float(cfg.get("reference_price") or bars[-1].close)
@@ -106,40 +68,46 @@ def run_alerts_check(settings: Settings) -> None:
                     4,
                 )
 
-            # Solo pasar velas a evaluate_asset_alerts si la escala coincide con el precio actual
-            # (evita falsos disparos por diferencia USD vs CEDEAR ARS en stop_price).
             last_close = bars[-1].close
             ratio = current_price / last_close if last_close > 0 else 0
             if 0.5 <= ratio <= 2.0:
                 ohlcv_for_eval = bars
+        else:
+            n_by_symbol[symbol] = cfg.get("n_value")
 
-        triggered = evaluate_asset_alerts(
-            symbol=symbol,
-            current_price=current_price,
-            asset_cfg=cfg,
-            ohlcv_candles=ohlcv_for_eval,
-        )
-
-        for alert in triggered:
-            alerts_found += 1
-            desc = (
-                f"**Activo:** {symbol}\n"
-                f"**Precio actual:** ${alert['current_price']:.2f}\n"
-                f"**Variación vs referencia:** {alert['pct_change']:+.2f}%\n"
-                f"**Motivo:** {alert['reason']}"
+        if evaluate_alerts:
+            triggered = evaluate_asset_alerts(
+                symbol=symbol,
+                current_price=current_price,
+                asset_cfg=cfg,
+                ohlcv_candles=ohlcv_for_eval,
             )
-            print(f"[ALERTA] {alert['title']} -> {alert['reason']}")
-            if settings.webhook_alerts:
-                send_discord_embed(
-                    webhook_url=settings.webhook_alerts,
-                    title=alert["title"],
-                    description=desc,
-                    color=alert["color"],
-                    footer="Solo informativo | Vos decidís si operar",
+            for alert in triggered:
+                collected_alerts.append(
+                    {
+                        "symbol": symbol,
+                        "kind": alert["kind"],
+                        "title": alert["title"],
+                        "reason": alert["reason"],
+                        "price": round(alert["current_price"], 2),
+                        "pctChange": round(alert["pct_change"], 2),
+                    }
                 )
 
     save_portfolio_state(STATE_FILE, state)
-    print(f"Chequeo de alertas finalizado. Alertas nuevas enviadas: {alerts_found}.")
+
+    payload = build_dashboard_payload(
+        state=state,
+        positions=positions,
+        active_alerts=collected_alerts,
+        n_by_symbol=n_by_symbol,
+    )
+    write_dashboard_json(Path(settings.dashboard_output_path), payload)
+
+    print(
+        f"Exportación completada -> {settings.dashboard_output_path} "
+        f"(posiciones: {len(payload['positions'])}, alertas: {len(collected_alerts)})."
+    )
 
 
 def parse_args() -> argparse.Namespace:
@@ -147,8 +115,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--mode",
         choices=["init", "alerts"],
-        default="init",
-        help="Modo de ejecución del programa",
+        default="alerts",
+        help="Modo de ejecución",
     )
     return parser.parse_args()
 
@@ -156,11 +124,7 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     settings = Settings.from_env()
-
-    if args.mode == "init":
-        run_init_check(settings)
-    elif args.mode == "alerts":
-        run_alerts_check(settings)
+    run_sync_and_export(settings=settings, evaluate_alerts=(args.mode == "alerts"))
 
 
 if __name__ == "__main__":

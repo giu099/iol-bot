@@ -1,4 +1,3 @@
-# src/config.py
 from dataclasses import dataclass
 import os
 from dotenv import load_dotenv
@@ -11,10 +10,7 @@ class Settings:
     iol_username: str
     iol_password: str
     iol_country: str
-    webhook_alerts: str
-    webhook_weekly: str
-    webhook_monthly: str
-    webhook_logs: str
+    dashboard_output_path: str
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -30,8 +26,8 @@ class Settings:
             iol_username=username,
             iol_password=password,
             iol_country=os.getenv("IOL_COUNTRY", "argentina").strip().lower(),
-            webhook_alerts=os.getenv("DISCORD_WEBHOOK_ALERTS", "").strip(),
-            webhook_weekly=os.getenv("DISCORD_WEBHOOK_WEEKLY", "").strip(),
-            webhook_monthly=os.getenv("DISCORD_WEBHOOK_MONTHLY", "").strip(),
-            webhook_logs=os.getenv("DISCORD_WEBHOOK_LOGS", "").strip(),
+            dashboard_output_path=os.getenv(
+                "DASHBOARD_OUTPUT_PATH",
+                "dashboard/public/data/portfolio_dashboard.json",
+            ).strip(),
         )
